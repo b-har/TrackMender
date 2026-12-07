@@ -17,7 +17,12 @@ const
 type
   EGpxError = class(Exception);
 
+  TGpxNamespace = record
+    Prefix, Uri: string;
+  end;
+
   TGpxPoint = record
+    ParentNamespaces: TArray<TGpxNamespace>;
     Lat, Lon: Double;
     MX, MY: Double;   // normalised web-mercator position, 0..1
     Raw: string;      // complete source text of the point element
@@ -194,7 +199,8 @@ const
 implementation
 
 uses
-  System.IOUtils, System.StrUtils, System.DateUtils;
+  System.IOUtils, System.StrUtils, System.DateUtils,
+  Winapi.Windows;
 
 const
   MaxMercLat = 85.05112878;
@@ -512,56 +518,246 @@ begin
     TryParseIsoTime(S, P.Time);
 end;
 
-{ Sets the text of a direct child element (ele / time), adding it when absent.
-  GPX wants <ele> first and <time> right behind it. }
-procedure SetChild(var ARaw: string; const ATag, AValue: string);
-var
-  P, Q, TE, I: Integer;
-  Open, Elem, ChildSep, Tag: string;
-begin
-  Open := '<' + ATag + '>';
-  P := Pos(Open, ARaw);
-  if P > 0 then
-  begin
-    Inc(P, Length(Open));
-    Q := PosEx('<', ARaw, P);
-    if Q > 0 then
-    begin
-      ARaw := Copy(ARaw, 1, P - 1) + AValue + Copy(ARaw, Q, MaxInt);
-      Exit;
-    end;
+type
+  TXmlFrame = record
+    Name: string;
+    Namespaces: TArray<TGpxNamespace>;
   end;
 
-  Elem := Open + AValue + '</' + ATag + '>';
-  P := Pos('<' + ATag + '/>', ARaw);
-  if P > 0 then
+  TChildSpan = record
+    First, OpenEnd, CloseStart, Last: Integer;
+  end;
+
+function NamePrefix(const AName: string): string;
+var
+  P: Integer;
+begin
+  P := Pos(':', AName);
+  Result := Copy(AName, 1, P - 1);
+end;
+
+function NamespaceOf(const ANamespaces: TArray<TGpxNamespace>; const APrefix: string): string;
+var
+  I: Integer;
+begin
+  for I := High(ANamespaces) downto 0 do
+    if ANamespaces[I].Prefix = APrefix then
+      Exit(ANamespaces[I].Uri);
+  Result := '';
+end;
+
+function TagNamespaces(const S: string; AStart, AEnd: Integer;
+  const AParent: TArray<TGpxNamespace>): TArray<TGpxNamespace>;
+var
+  I, First, N: Integer;
+  Name: string;
+  Quote: Char;
+begin
+  Result := AParent;
+  I := AStart + 1;
+  while (I < AEnd) and not IsWs(S[I]) do
+    Inc(I);
+  while I < AEnd do
   begin
-    ARaw := Copy(ARaw, 1, P - 1) + Elem + Copy(ARaw, P + Length(ATag) + 3, MaxInt);
+    while (I < AEnd) and IsWs(S[I]) do
+      Inc(I);
+    if (I = AEnd) or (S[I] = '/') then
+      Break;
+    First := I;
+    while (I < AEnd) and (S[I] <> '=') and not IsWs(S[I]) do
+      Inc(I);
+    Name := Copy(S, First, I - First);
+    while (I < AEnd) and IsWs(S[I]) do
+      Inc(I);
+    if (I = AEnd) or (S[I] <> '=') then
+      Break;
+    Inc(I);
+    while (I < AEnd) and IsWs(S[I]) do
+      Inc(I);
+    Quote := S[I];
+    if (Quote <> '"') and (Quote <> '''') then
+      Break;
+    Inc(I);
+    First := I;
+    while (I < AEnd) and (S[I] <> Quote) do
+      Inc(I);
+    if (Name = 'xmlns') or (Copy(Name, 1, 6) = 'xmlns:') then
+    begin
+      N := Length(Result);
+      SetLength(Result, N + 1);
+      Result[N].Prefix := Copy(Name, 7, MaxInt);
+      Result[N].Uri := Copy(S, First, I - First);
+    end;
+    Inc(I);
+  end;
+end;
+
+function SkipSpecialXml(const S: string; var AIndex: Integer): Boolean;
+var
+  P, Start: Integer;
+  Closing: string;
+begin
+  Start := AIndex;
+  if StartsAt(S, Start, '<!--') then
+  begin
+    Inc(Start, 4);
+    Closing := '-->';
+  end
+  else if StartsAt(S, Start, '<![CDATA[') then
+  begin
+    Inc(Start, 9);
+    Closing := ']]>';
+  end
+  else if StartsAt(S, Start, '<?') then
+  begin
+    Inc(Start, 2);
+    Closing := '?>';
+  end
+  else
+    Exit(False);
+  P := PosEx(Closing, S, Start);
+  if P = 0 then
+    AIndex := Length(S) + 1
+  else
+    AIndex := P + Length(Closing);
+  Result := True;
+end;
+
+function FindPointChild(const APoint: TGpxPoint; const ATag: string;
+  out ASpan: TChildSpan): Boolean;
+var
+  S, PointUri, Prefix: string;
+  Scope: TArray<TGpxNamespace>;
+  I, TagEnd, Depth: Integer;
+begin
+  ASpan := Default(TChildSpan);
+  S := APoint.Raw;
+  TagEnd := FindTagEnd(S, 1);
+  if (TagEnd = 0) or (S[TagEnd - 1] = '/') then
+    Exit(False);
+  Scope := TagNamespaces(S, 1, TagEnd, APoint.ParentNamespaces);
+  PointUri := NamespaceOf(Scope, NamePrefix(TagName(S, 1, True)));
+  I := TagEnd + 1;
+  Depth := 0;
+  while I <= Length(S) do
+  begin
+    I := PosEx('<', S, I);
+    if I = 0 then
+      Break;
+    if SkipSpecialXml(S, I) then
+      Continue;
+    TagEnd := FindTagEnd(S, I);
+    if TagEnd = 0 then
+      Break;
+    if S[I + 1] = '/' then
+    begin
+      if Depth = 0 then
+        Break;
+      Dec(Depth);
+      if (Depth = 0) and (ASpan.First > 0) then
+      begin
+        ASpan.CloseStart := I;
+        ASpan.Last := TagEnd;
+        Exit(True);
+      end;
+    end
+    else
+    begin
+      if (Depth = 0) and (TagName(S, I) = ATag) then
+      begin
+        Prefix := NamePrefix(TagName(S, I, True));
+        if NamespaceOf(TagNamespaces(S, I, TagEnd, Scope), Prefix) = PointUri then
+        begin
+          ASpan.First := I;
+          ASpan.OpenEnd := TagEnd;
+          if S[TagEnd - 1] = '/' then
+          begin
+            ASpan.Last := TagEnd;
+            Exit(True);
+          end;
+        end;
+      end;
+      if S[TagEnd - 1] <> '/' then
+        Inc(Depth);
+    end;
+    I := TagEnd + 1;
+  end;
+  Result := False;
+end;
+
+{ Read character data and retain comments and processing instructions when editing it. }
+function ReadScalar(const S: string; const ASpan: TChildSpan;
+  out AText, ABefore, AAfter: string): Boolean;
+var
+  I, P, Start: Integer;
+begin
+  AText := '';
+  ABefore := '';
+  AAfter := '';
+  I := ASpan.OpenEnd + 1;
+  while I < ASpan.CloseStart do
+  begin
+    P := PosEx('<', S, I);
+    AText := AText + DecodeEntities(Copy(S, I, P - I));
+    if P = ASpan.CloseStart then
+      Break;
+    Start := P;
+    if not SkipSpecialXml(S, P) or (P > ASpan.CloseStart) then
+      Exit(False);
+    if StartsAt(S, Start, '<![CDATA[') then
+      AText := AText + Copy(S, Start + 9, P - Start - 12)
+    else if Trim(AText) = '' then
+      ABefore := ABefore + Copy(S, Start, P - Start)
+    else
+      AAfter := AAfter + Copy(S, Start, P - Start);
+    I := P;
+  end;
+  AText := Trim(AText);
+  Result := True;
+end;
+
+procedure SetChild(var APoint: TGpxPoint; const ATag, AValue: string);
+var
+  Span: TChildSpan;
+  P, TE, I: Integer;
+  OldValue, BeforeValue, AfterValue, Elem, ChildSep, Tag, Prefix: string;
+begin
+  if FindPointChild(APoint, ATag, Span) then
+  begin
+    if Span.CloseStart = 0 then
+    begin
+      Tag := TagName(APoint.Raw, Span.First, True);
+      APoint.Raw := Copy(APoint.Raw, 1, Span.OpenEnd - 2) + '>' +
+        AValue + '</' + Tag + '>' + Copy(APoint.Raw, Span.Last + 1, MaxInt);
+    end
+    else if ReadScalar(APoint.Raw, Span, OldValue, BeforeValue, AfterValue) then
+      APoint.Raw := Copy(APoint.Raw, 1, Span.OpenEnd) + BeforeValue + AValue + AfterValue +
+        Copy(APoint.Raw, Span.CloseStart, MaxInt);
     Exit;
   end;
 
-  TE := FindTagEnd(ARaw, 1);
+  TE := FindTagEnd(APoint.Raw, 1);
   if TE = 0 then
     Exit;
-  if ARaw[TE - 1] = '/' then
+  Tag := TagName(APoint.Raw, 1, True);
+  Prefix := NamePrefix(Tag);
+  Elem := ATag;
+  if Prefix <> '' then
+    Elem := Prefix + ':' + ATag;
+  Elem := '<' + Elem + '>' + AValue + '</' + Elem + '>';
+  if APoint.Raw[TE - 1] = '/' then
   begin
-    // <trkpt .../> becomes an element with content
-    Tag := TagName(ARaw, 1, True);
-    ARaw := TrimRight(Copy(ARaw, 1, TE - 2)) + '>' + Elem + '</' + Tag + '>';
+    APoint.Raw := TrimRight(Copy(APoint.Raw, 1, TE - 2)) + '>' + Elem + '</' + Tag + '>';
     Exit;
   end;
   I := TE + 1;
-  while (I <= Length(ARaw)) and IsWs(ARaw[I]) do
+  while (I <= Length(APoint.Raw)) and IsWs(APoint.Raw[I]) do
     Inc(I);
-  ChildSep := Copy(ARaw, TE + 1, I - TE - 1);
+  ChildSep := Copy(APoint.Raw, TE + 1, I - TE - 1);
   P := TE;
-  if ATag = 'time' then
-  begin
-    Q := Pos('</ele>', ARaw);
-    if Q > 0 then
-      P := Q + 5;
-  end;
-  ARaw := Copy(ARaw, 1, P) + ChildSep + Elem + Copy(ARaw, P + 1, MaxInt);
+  if (ATag = 'time') and FindPointChild(APoint, 'ele', Span) then
+    P := Span.Last;
+  APoint.Raw := Copy(APoint.Raw, 1, P) + ChildSep + Elem + Copy(APoint.Raw, P + 1, MaxInt);
 end;
 
 { ---- TGpxSegment ----------------------------------------------------------- }
@@ -707,7 +903,9 @@ end;
 procedure TGpxDoc.Parse(const S: string);
 var
   N, I, TagEnd, LastEmit, PtStart, SegDepth, VS, VL, J: Integer;
-  Stack: TList<string>;
+  Stack: TList<TXmlFrame>;
+  Frame: TXmlFrame;
+  ParentScope: TArray<TGpxNamespace>;
   Seg: TGpxSegment;
   InPt, SelfClose: Boolean;
   Name, SegTag, PtTag, TrackName: string;
@@ -763,7 +961,7 @@ begin
   Seg := nil;
   InPt := False;
   TrackName := '';
-  Stack := TList<string>.Create;
+  Stack := TList<TXmlFrame>.Create;
   try
     while I <= N do
     begin
@@ -802,7 +1000,7 @@ begin
         Name := TagName(S, I);
         if InPt then
         begin
-          if Name = PtTag then
+          if (Name = PtTag) and (Stack.Count = SegDepth + 2) then
           begin
             AddPoint(TagEnd);
             InPt := False;
@@ -825,6 +1023,9 @@ begin
       if TagEnd = 0 then Break;
       SelfClose := S[TagEnd - 1] = '/';
       Name := TagName(S, I);
+      ParentScope := nil;
+      if Stack.Count > 0 then
+        ParentScope := Stack.Last.Namespaces;
 
       if not InPt then
       begin
@@ -852,7 +1053,7 @@ begin
           else if Name = 'trk' then
             TrackName := ''
           else if (Name = 'name') and not SelfClose and (Stack.Count > 0) and
-            (Stack.Last = 'trk') then
+            (Stack.Last.Name = 'trk') then
             TrackName := InnerText(TagEnd + 1);
         end
         else if (Name = PtTag) and (Stack.Count = SegDepth + 1) then
@@ -860,6 +1061,7 @@ begin
           AddGap(I);
           PtStart := I;
           Pt := Default(TGpxPoint);
+          Pt.ParentNamespaces := ParentScope;
           if not (FindAttr(S, I, 'lat', VS, VL) and
             TryStrToFloat(Trim(Copy(S, VS, VL)), Pt.Lat, Inv) and
             FindAttr(S, I, 'lon', VS, VL) and
@@ -881,7 +1083,11 @@ begin
       end;
 
       if not SelfClose then
-        Stack.Add(Name);
+      begin
+        Frame.Name := Name;
+        Frame.Namespaces := TagNamespaces(S, I, TagEnd, ParentScope);
+        Stack.Add(Frame);
+      end;
       I := TagEnd + 1;
     end;
 
@@ -939,10 +1145,91 @@ begin
   end;
 end;
 
+procedure DiscardSibling(const AName: string);
+begin
+  {$IFDEF MSWINDOWS}
+  DeleteFileW(PWideChar(UnicodeString(AName)));
+  {$ELSE}
+  SysUtils.DeleteFile(AName);
+  {$ENDIF}
+end;
+
+{ A temporary file must be on the same volume as its destination. }
+function WriteSibling(const ATarget: string; ASource: TStream): string;
+var
+  Id: TGUID;
+  Handle: THandle;
+  Stream: THandleStream;
+begin
+  if CreateGUID(Id) <> 0 then
+    raise EGpxError.Create('Could not create a temporary file name.');
+  Result := IncludeTrailingPathDelimiter(ExtractFilePath(ExpandFileName(ATarget))) +
+    '.trackmender-' + GUIDToString(Id) + '.tmp';
+  {$IFDEF MSWINDOWS}
+  Handle := CreateFileW(PWideChar(UnicodeString(Result)), GENERIC_WRITE, 0, nil,
+    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+  if Handle = INVALID_HANDLE_VALUE then
+    RaiseLastOSError;
+  {$ELSE}
+  Handle := fpOpen(PChar(Result), O_WRONLY or O_CREAT or O_EXCL, &600);
+  if Handle = THandle(-1) then
+    RaiseLastOSError;
+  {$ENDIF}
+  try
+    try
+      Stream := THandleStream.Create(Handle);
+      try
+        Stream.CopyFrom(ASource, 0);
+        {$IFDEF MSWINDOWS}
+        if not FlushFileBuffers(Handle) then
+          RaiseLastOSError;
+        {$ELSE}
+        if fpFsync(Handle) <> 0 then
+          RaiseLastOSError;
+        {$ENDIF}
+      finally
+        Stream.Free;
+      end;
+    finally
+      FileClose(Handle);
+    end;
+  except
+    DiscardSibling(Result);
+    raise;
+  end;
+end;
+
+procedure PublishSibling(const ATemp, ATarget: string; AReplace: Boolean);
+{$IFDEF MSWINDOWS}
+const
+  WriteThrough = $00000008;  // MOVEFILE_WRITE_THROUGH
+var
+  Flags: DWORD;
+begin
+  Flags := WriteThrough;
+  if AReplace then
+    Flags := Flags or MOVEFILE_REPLACE_EXISTING;
+  if not MoveFileExW(PWideChar(UnicodeString(ATemp)), PWideChar(UnicodeString(ATarget)), Flags) then
+    RaiseLastOSError;
+end;
+{$ELSE}
+begin
+  if AReplace then
+  begin
+    if not RenameFile(ATemp, ATarget) then
+      RaiseLastOSError;
+  end
+  else if fpLink(PChar(ATemp), PChar(ATarget)) <> 0 then
+    RaiseLastOSError;
+end;
+{$ENDIF}
+
 procedure TGpxDoc.Save;
 var
   Bytes: TBytes;
-  Tmp: string;
+  Tmp, BackupTmp: string;
+  Source: TStream;
+  TargetExists: Boolean;
 begin
   if FFileName = '' then
     raise EGpxError.Create('No file name.');
@@ -950,22 +1237,33 @@ begin
   if FHasBom then
     Bytes := FEncoding.GetPreamble + Bytes;
 
-  // Finish writing the temporary file before backing up and replacing the GPX.
-  Tmp := FFileName + '.tmp';
-  TFile.WriteAllBytes(Tmp, Bytes);
+  Source := TBytesStream.Create(Bytes);
   try
-    if TFile.Exists(FFileName) then
-    begin
-      TFile.Copy(FFileName, FFileName + '.bak', True);
-      TFile.Delete(FFileName);
-    end;
-    TFile.Move(Tmp, FFileName);
-  except
-    if TFile.Exists(Tmp) and TFile.Exists(FFileName) then
-      TFile.Delete(Tmp);
-    raise;
+    Tmp := WriteSibling(FFileName, Source);
+  finally
+    Source.Free;
   end;
-  FSavedPos := FPos;
+  try
+    TargetExists := TFile.Exists(FFileName);
+    if TargetExists then
+    begin
+      Source := TFileStream.Create(FFileName, fmOpenRead or fmShareDenyWrite);
+      try
+        BackupTmp := WriteSibling(FFileName, Source);
+      finally
+        Source.Free;
+      end;
+      try
+        PublishSibling(BackupTmp, FFileName + '.bak', True);
+      finally
+        DiscardSibling(BackupTmp);
+      end;
+    end;
+    PublishSibling(Tmp, FFileName, TargetExists);
+    FSavedPos := FPos;
+  finally
+    DiscardSibling(Tmp);
+  end;
 end;
 
 { ---- editing --------------------------------------------------------------- }
@@ -1084,7 +1382,7 @@ var
   A, B: PGpxPoint;
   NewPt: TGpxPoint;
   E: TGpxEdit;
-  Tag, ChildSep, CloseSep, Ele, Tm, EA, TA, TB: string;
+  Tag, Prefix, Attr, Uri, ChildSep, CloseSep, Ele, Tm, EA, TA, TB: string;
   FA, FB: Double;
   DA, DB: TDateTime;
   TE, I, J: Integer;
@@ -1123,7 +1421,19 @@ begin
 
   // mirror the formatting of the point we are inserting next to
   Tag := TagName(A.Raw, 1, True);
+  Prefix := NamePrefix(Tag);
+  NewPt.ParentNamespaces := A.ParentNamespaces;
   NewPt.Raw := '<' + Tag + ' lat="' + CoordStr(NewPt.Lat) + '" lon="' + CoordStr(NewPt.Lon) + '"';
+  Uri := NamespaceOf(TagNamespaces(A.Raw, 1, FindTagEnd(A.Raw, 1), A.ParentNamespaces), Prefix);
+  if Uri <> NamespaceOf(A.ParentNamespaces, Prefix) then
+  begin
+    Attr := 'xmlns';
+    if Prefix <> '' then
+      Attr := Attr + ':' + Prefix;
+    NewPt.Raw := NewPt.Raw + ' ' + Attr + '="' + StringReplace(Uri, '"', '&quot;', [rfReplaceAll]) + '"';
+  end;
+  if Prefix <> '' then
+    Prefix := Prefix + ':';
   if (Ele = '') and (Tm = '') then
     NewPt.Raw := NewPt.Raw + '/>'
   else
@@ -1140,9 +1450,9 @@ begin
     CloseSep := Copy(A.Raw, I, J - I);
     NewPt.Raw := NewPt.Raw + '>';
     if Ele <> '' then
-      NewPt.Raw := NewPt.Raw + ChildSep + '<ele>' + Ele + '</ele>';
+      NewPt.Raw := NewPt.Raw + ChildSep + '<' + Prefix + 'ele>' + Ele + '</' + Prefix + 'ele>';
     if Tm <> '' then
-      NewPt.Raw := NewPt.Raw + ChildSep + '<time>' + Tm + '</time>';
+      NewPt.Raw := NewPt.Raw + ChildSep + '<' + Prefix + 'time>' + Tm + '</' + Prefix + 'time>';
     NewPt.Raw := NewPt.Raw + CloseSep + '</' + Tag + '>';
   end;
 
@@ -1279,16 +1589,13 @@ end;
 
 class function TGpxDoc.ChildText(const APoint: TGpxPoint; const ATag: string): string;
 var
-  P, Q: Integer;
+  Span: TChildSpan;
+  BeforeValue, AfterValue: string;
 begin
   Result := '';
-  P := Pos('<' + ATag + '>', APoint.Raw);
-  if P = 0 then
-    Exit;
-  Inc(P, Length(ATag) + 2);
-  Q := PosEx('<', APoint.Raw, P);
-  if Q > 0 then
-    Result := Trim(Copy(APoint.Raw, P, Q - P));
+  if FindPointChild(APoint, ATag, Span) then
+    if not ReadScalar(APoint.Raw, Span, Result, BeforeValue, AfterValue) then
+      Result := '';
 end;
 
 { ---- elevation / time repair ------------------------------------------------ }
@@ -1543,7 +1850,7 @@ begin
             V := Seg[A].Ele
           else
             V := Seg[B].Ele;
-          SetChild(Pt.Raw, 'ele', FormatFloat('0.##', V, Inv));
+          SetChild(Pt, 'ele', FormatFloat('0.##', V, Inv));
           Changed := True;
         end;
 
@@ -1559,7 +1866,7 @@ begin
             V := Seg[B].Time - (Cum[B] - Cum[I]) * Rate;
           if V <> 0 then
           begin
-            SetChild(Pt.Raw, 'time', IsoTime(V, Millis));
+            SetChild(Pt, 'time', IsoTime(V, Millis));
             Changed := True;
           end;
         end;
@@ -1772,7 +2079,7 @@ begin
       Continue;
     I := Plan.First + K;
     Pt := Seg[I]^;
-    SetChild(Pt.Raw, 'ele', FormatFloat('0.##', Plan.Values[K], Inv));
+    SetChild(Pt, 'ele', FormatFloat('0.##', Plan.Values[K], Inv));
     ReadMeta(Pt);
     if Pt.Raw = Seg[I].Raw then
       Continue;
@@ -1921,9 +2228,9 @@ end;
 
 function TGpxDoc.CanFixTime(ASeg, AIdx: Integer): Boolean;
 var
-  A, B: Integer;
+  Plan: TGpxTimePlan;
 begin
-  Result := FixTimeSpan(ASeg, AIdx, A, B);
+  Result := PlanFixTime(ASeg, AIdx, Plan);
 end;
 
 function TGpxDoc.PlanFixTime(ASeg, AIdx: Integer; out APlan: TGpxTimePlan; ALevel: Integer): Boolean;
@@ -1996,7 +2303,7 @@ begin
     Secs := Frac(V) * SecsPerDay;
     Millis := (Abs(Secs - Round(Secs)) > 0.0005) or SrcMillis;
     Pt := Seg[I]^;
-    SetChild(Pt.Raw, 'time', IsoTime(V, Millis));
+    SetChild(Pt, 'time', IsoTime(V, Millis));
     ReadMeta(Pt);
     if Pt.Raw = Seg[I].Raw then
       Continue;

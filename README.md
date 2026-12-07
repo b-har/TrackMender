@@ -1,8 +1,8 @@
 # TrackMender
 
 Frankie's GPX Track Mender is a Windows app for editing recorded GPX tracks on a map.
-It edits the relevant parts of the GPX and keeps the surrounding XML text. Each save
-keeps the previous version as a `.bak` file next to the GPX.
+TrackMender writes the updated GPX to a temporary file, then swaps it into place in one
+step. It keeps the previous version as a `.bak` file next to the GPX.
 
 ## Edit a track
 
@@ -40,7 +40,8 @@ imperial, metric, aviation, and marine units.
 **Fix: Elevation** works the same way for elevation. It previews new values for the selected
 point and any out-of-line points next to it, taken from the good points on either side. Use
 **Normalize** to repair missing or implausible elevations and missing or out-of-order
-timestamps where the segment has enough usable readings.
+timestamps where the segment has enough usable readings. Repairs update the actual
+GPX fields and preserve comments and XML prefixes.
 
 ## Keyboard shortcuts
 

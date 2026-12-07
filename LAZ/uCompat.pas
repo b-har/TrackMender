@@ -169,6 +169,7 @@ var
   I: Integer;
 begin
   H := 2166136261;   // FNV-1a
+  // TODO: Debug range checks can fail here (mask the product to 32 bits before assigning it).
   for I := 1 to Length(S) do
     H := (H xor Ord(S[I])) * 16777619;
   Result := LowerCase(IntToHex(H, 8));

@@ -26,8 +26,11 @@ RULES = {}
 
 RULES['uGpx.pas'] = [
     ("interface\n\nuses\n  System.SysUtils, System.Classes, System.Math, System.Generics.Collections;",
-     "{$mode delphi}{$H+}{$POINTERMATH ON}\n\ninterface\n\nuses\n  SysUtils, Classes, Math, Generics.Collections;"),
-    ("  System.IOUtils, System.StrUtils, System.DateUtils;", "  StrUtils, DateUtils, uCompat;"),
+     "{$mode delphi}{$H+}{$POINTERMATH ON}\n\ninterface\n\nuses\n"
+     "  {$IFDEF MSWINDOWS}Windows,{$ELSE}BaseUnix, Unix,{$ENDIF}\n"
+     "  SysUtils, Classes, Math, Generics.Collections;"),
+    ("  System.IOUtils, System.StrUtils, System.DateUtils,\n  Winapi.Windows;",
+     "  StrUtils, DateUtils, uCompat;"),
     # FPC's TList<T> has no List property: a subclass hands out the item array
     ("  PGpxPoint = ^TGpxPoint;\n",
      "  PGpxPoint = ^TGpxPoint;\n\n"
