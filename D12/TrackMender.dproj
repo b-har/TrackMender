@@ -79,8 +79,8 @@
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_2_Win64)'!=''">
         <VerInfo_AutoIncVersion>true</VerInfo_AutoIncVersion>
-        <VerInfo_Build>297</VerInfo_Build>
-        <VerInfo_Keys>CompanyName=b-har;FileDescription=Frankie&apos;s GPX Track Mender;FileVersion=1.0.0.297;InternalName=TrackMender;LegalCopyright=Copyright (c) 2026 b-har;LegalTrademarks=;OriginalFilename=TrackMender.exe;ProgramID=com.b-har.TrackMender;ProductName=TrackMender;ProductVersion=1.0;Comments=</VerInfo_Keys>
+        <VerInfo_Build>298</VerInfo_Build>
+        <VerInfo_Keys>CompanyName=b-har;FileDescription=Frankie&apos;s GPX Track Mender;FileVersion=1.0.0.298;InternalName=TrackMender;LegalCopyright=Copyright (c) 2026 b-har;LegalTrademarks=;OriginalFilename=TrackMender.exe;ProgramID=com.b-har.TrackMender;ProductName=TrackMender;ProductVersion=1.0;Comments=</VerInfo_Keys>
     </PropertyGroup>
     <ItemGroup>
         <DelphiCompile Include="$(MainSource)">
